@@ -22,6 +22,13 @@ const FBX_ANIM_URLS = {
 // Pre-allocated math scratch objects for zero-GC updates
 const _euler = new THREE.Euler();
 const _quatDelta = new THREE.Quaternion();
+const _qRootW = new THREE.Quaternion();
+const _qParentW = new THREE.Quaternion();
+const _qRel = new THREE.Quaternion();
+const _qRelInv = new THREE.Quaternion();
+const _qMapped = new THREE.Quaternion();
+const _matInv = new THREE.Matrix4();
+const _vDelta = new THREE.Vector3();
 
 async function assetExistsAsBinary(url: string): Promise<boolean> {
   try {
@@ -36,6 +43,36 @@ async function assetExistsAsBinary(url: string): Promise<boolean> {
 
 function getSkinSpec(skinId: CharacterSkinId) {
   return CHARACTER_SKINS.find((s) => s.id === skinId) ?? CHARACTER_SKINS[0];
+}
+
+/**
+ * Selects the real animation clip from a loaded FBX group, skipping static
+ * calibration/targeting pose clips (e.g. "Root|0.Targeting Pose").
+ */
+export function selectAnimationClip(
+  fbx: THREE.Group,
+  preferredKeyword: string,
+  fallback: THREE.AnimationClip
+): THREE.AnimationClip {
+  const clips = fbx.animations ?? [];
+  if (clips.length === 0) return fallback;
+
+  const isTargetingPose = (clip: THREE.AnimationClip) =>
+    /targeting\s*pose/i.test(clip.name);
+
+  const keywordRegex = new RegExp(preferredKeyword, 'i');
+  const namedMatch = clips.find(
+    (c) => !isTargetingPose(c) && keywordRegex.test(c.name)
+  );
+  if (namedMatch) return namedMatch;
+
+  const nonTargeting = clips
+    .filter((c) => !isTargetingPose(c))
+    .sort((a, b) => b.duration - a.duration);
+  if (nonTargeting.length > 0) return nonTargeting[0];
+
+  const longest = [...clips].sort((a, b) => b.duration - a.duration)[0];
+  return longest ?? fallback;
 }
 
 /**
@@ -640,22 +677,52 @@ export class CharacterAnimationController {
     this.activeClipKey = nextClip;
   }
 
-  private addBoneEulerOffset(boneName: string, rx: number, ry: number, rz: number, weight = 1): void {
+  private addCharacterSpaceRotation(
+    boneName: string,
+    pitchForward: number,
+    yawLeft: number,
+    rollRight: number,
+    weight = 1
+  ): void {
     if (weight <= 0.001) return;
     const bone = this.bones.get(boneName);
-    if (!bone) return;
-    _euler.set(rx * weight, ry * weight, rz * weight, 'XYZ');
+    if (!bone || !bone.parent) return;
+
+    this.root.getWorldQuaternion(_qRootW);
+    bone.parent.getWorldQuaternion(_qParentW);
+    _qRel.copy(_qParentW).invert().multiply(_qRootW);
+    _qRelInv.copy(_qRel).invert();
+
+    _euler.set(pitchForward * weight, yawLeft * weight, rollRight * weight, 'XYZ');
     _quatDelta.setFromEuler(_euler);
-    bone.quaternion.multiply(_quatDelta);
+    _qMapped.copy(_qRel).multiply(_quatDelta).multiply(_qRelInv);
+
+    bone.quaternion.premultiply(_qMapped);
+    bone.updateMatrixWorld(true);
   }
 
-  private offsetBonePos(boneName: string, dx: number, dy: number, dz: number, weight = 1): void {
+  private offsetCharacterSpacePos(
+    boneName: string,
+    dxLeft: number,
+    dyUp: number,
+    dzForward: number,
+    weight = 1
+  ): void {
     if (weight <= 0.001) return;
     const bone = this.bones.get(boneName);
-    if (!bone) return;
-    bone.position.x += dx * weight;
-    bone.position.y += dy * weight;
-    bone.position.z += dz * weight;
+    if (!bone || !bone.parent) return;
+
+    this.root.getWorldQuaternion(_qRootW);
+    _vDelta.set(dxLeft * weight, dyUp * weight, dzForward * weight).applyQuaternion(_qRootW);
+
+    _matInv.copy(bone.parent.matrixWorld).invert();
+    _matInv.elements[12] = 0;
+    _matInv.elements[13] = 0;
+    _matInv.elements[14] = 0;
+    _vDelta.applyMatrix4(_matInv);
+
+    bone.position.add(_vDelta);
+    bone.updateMatrixWorld(true);
   }
 
   public update(
@@ -687,6 +754,7 @@ export class CharacterAnimationController {
 
     // Advance AnimationMixer first
     this.mixer.update(dt);
+    this.root.updateMatrixWorld(true);
 
     // Smooth procedural blend weights using exponential damping
     const duckTarget = animState === 'duck' ? 1 : 0;
@@ -703,56 +771,59 @@ export class CharacterAnimationController {
     this.dodgeTilt = THREE.MathUtils.damp(this.dodgeTilt, dodgeTarget, 14, dt);
     this.landSquash = THREE.MathUtils.damp(this.landSquash, 0, 12, dt);
 
-    // Apply procedural bone animations on top of mixer pose (never scaling whole model)
-    // 1. Duck pose (tucked crouch while running)
+    const isFbx = this.assetMode === 'fbx';
+
+    // Apply procedural bone animations in character-root space on top of mixer pose
+    // 1. Duck pose (tucked crouch while running beneath overhead arches)
     if (this.duckBlend > 0.01) {
       const w = this.duckBlend;
-      this.offsetBonePos('Hips', 0, -0.34, 0, w);
-      this.addBoneEulerOffset('Spine', 0.45, 0, 0, w);
-      this.addBoneEulerOffset('Chest', 0.38, 0, 0, w);
-      this.addBoneEulerOffset('Head', -0.52, 0, 0, w);
-      this.addBoneEulerOffset('LeftUpLeg', -0.95, 0, 0, w);
-      this.addBoneEulerOffset('RightUpLeg', -0.95, 0, 0, w);
-      this.addBoneEulerOffset('LeftLeg', 1.45, 0, 0, w);
-      this.addBoneEulerOffset('RightLeg', 1.45, 0, 0, w);
-      this.addBoneEulerOffset('LeftArm', 0.55, 0, 0.25, w);
-      this.addBoneEulerOffset('RightArm', 0.55, 0, -0.25, w);
+      this.offsetCharacterSpacePos('Hips', 0, isFbx ? -0.25 : -0.34, 0, w);
+      this.addCharacterSpaceRotation('Spine', isFbx ? 0.56 : 0.45, 0, 0, w);
+      this.addCharacterSpaceRotation('Chest', isFbx ? 0.44 : 0.38, 0, 0, w);
+      this.addCharacterSpaceRotation('Head', -0.58, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftUpLeg', isFbx ? -0.82 : -0.95, 0, 0, w);
+      this.addCharacterSpaceRotation('RightUpLeg', isFbx ? -0.82 : -0.95, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftLeg', isFbx ? 1.25 : 1.45, 0, 0, w);
+      this.addCharacterSpaceRotation('RightLeg', isFbx ? 1.25 : 1.45, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftArm', 0.22, 0, 0.2, w);
+      this.addCharacterSpaceRotation('RightArm', 0.22, 0, -0.2, w);
     }
 
     // 2. Slide pose (low parkour slide beneath overhead arches)
     if (this.slideBlend > 0.01) {
       const w = this.slideBlend;
-      this.offsetBonePos('Hips', 0, -0.44, 0, w);
-      this.addBoneEulerOffset('Hips', -0.48, 0.25, 0, w);
-      this.addBoneEulerOffset('Spine', -0.34, -0.15, 0, w);
-      this.addBoneEulerOffset('Head', 0.58, 0, 0, w);
-      this.addBoneEulerOffset('LeftUpLeg', -1.25, 0, 0, w);
-      this.addBoneEulerOffset('LeftLeg', 0.15, 0, 0, w);
-      this.addBoneEulerOffset('RightUpLeg', 0.45, 0, 0, w);
-      this.addBoneEulerOffset('RightLeg', 1.35, 0, 0, w);
-      this.addBoneEulerOffset('LeftArm', -0.65, 0, 0.55, w);
-      this.addBoneEulerOffset('RightArm', 0.45, 0, -0.48, w);
+      this.offsetCharacterSpacePos('Hips', 0, isFbx ? -0.42 : -0.44, 0, w);
+      this.addCharacterSpaceRotation('Hips', isFbx ? -0.62 : -0.48, 0.24, 0, w);
+      this.addCharacterSpaceRotation('Spine', isFbx ? -0.44 : -0.34, -0.15, 0, w);
+      this.addCharacterSpaceRotation('Chest', isFbx ? -0.18 : 0, 0, 0, w);
+      this.addCharacterSpaceRotation('Head', 0.58, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftUpLeg', isFbx ? -1.05 : -1.25, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftLeg', 0.15, 0, 0, w);
+      this.addCharacterSpaceRotation('RightUpLeg', 0.42, 0, 0, w);
+      this.addCharacterSpaceRotation('RightLeg', isFbx ? 1.15 : 1.35, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftArm', -0.55, 0, 0.48, w);
+      this.addCharacterSpaceRotation('RightArm', 0.45, 0, -0.45, w);
     }
 
     // 3. Dodge Left / Dodge Right banking & torso twist
     if (Math.abs(this.dodgeTilt) > 0.01) {
-      const t = this.dodgeTilt; // negative = dodging left (-X), positive = dodging right (+X)
-      this.addBoneEulerOffset('Hips', 0, -t * 0.22, -t * 0.26, 1);
-      this.addBoneEulerOffset('Spine', 0.08 * Math.abs(t), -t * 0.14, -t * 0.18, 1);
-      this.addBoneEulerOffset('Head', 0, t * 0.22, t * 0.24, 1);
-      this.addBoneEulerOffset('LeftArm', 0, 0, Math.max(0, -t) * 0.35 + 0.1, 1);
-      this.addBoneEulerOffset('RightArm', 0, 0, -Math.max(0, t) * 0.35 - 0.1, 1);
+      const t = this.dodgeTilt; // negative = dodging left (-X world), positive = dodging right (+X world)
+      this.addCharacterSpaceRotation('Hips', 0, -t * 0.2, t * 0.24, 1);
+      this.addCharacterSpaceRotation('Spine', 0.08 * Math.abs(t), -t * 0.14, t * 0.18, 1);
+      this.addCharacterSpaceRotation('Head', 0, t * 0.22, -t * 0.2, 1);
+      this.addCharacterSpaceRotation('LeftArm', 0, 0, Math.max(0, -t) * 0.35 + 0.08, 1);
+      this.addCharacterSpaceRotation('RightArm', 0, 0, -Math.max(0, t) * 0.35 - 0.08, 1);
     }
 
     // 4. Landing impact knee absorption
     if (this.landSquash > 0.01) {
       const w = this.landSquash;
-      this.offsetBonePos('Hips', 0, -0.18, 0, w);
-      this.addBoneEulerOffset('Spine', 0.24, 0, 0, w);
-      this.addBoneEulerOffset('LeftUpLeg', -0.55, 0, 0, w);
-      this.addBoneEulerOffset('RightUpLeg', -0.55, 0, 0, w);
-      this.addBoneEulerOffset('LeftLeg', 0.92, 0, 0, w);
-      this.addBoneEulerOffset('RightLeg', 0.92, 0, 0, w);
+      this.offsetCharacterSpacePos('Hips', 0, isFbx ? -0.12 : -0.18, 0, w);
+      this.addCharacterSpaceRotation('Spine', 0.24, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftUpLeg', -0.45, 0, 0, w);
+      this.addCharacterSpaceRotation('RightUpLeg', -0.45, 0, 0, w);
+      this.addCharacterSpaceRotation('LeftLeg', 0.8, 0, 0, w);
+      this.addCharacterSpaceRotation('RightLeg', 0.8, 0, 0, w);
     }
   }
 
@@ -844,10 +915,11 @@ export async function loadRunnerCharacter(
         }
       });
 
+      const fallbackClips = buildProceduralKenneyClips();
       const clips = {
-        idle: idleFbx.animations[0] ?? buildProceduralKenneyClips().idle,
-        run: runFbx.animations[0] ?? buildProceduralKenneyClips().run,
-        jump: jumpFbx.animations[0] ?? buildProceduralKenneyClips().jump,
+        idle: selectAnimationClip(idleFbx, 'idle', fallbackClips.idle),
+        run: selectAnimationClip(runFbx, 'run', fallbackClips.run),
+        jump: selectAnimationClip(jumpFbx, 'jump', fallbackClips.jump),
       };
       const inspection = inspectSkeletonAndTracks(modelRoot, clips);
 
@@ -855,7 +927,7 @@ export async function loadRunnerCharacter(
         modelRoot,
         clips,
         assetMode: 'fbx',
-        assetNote: `Loaded FBX model (${inspection.boneNames.length} bones) via FBXLoader`,
+        assetNote: `Loaded FBX model (${inspection.boneNames.length} bones, clips: ${clips.idle.name} / ${clips.run.name} / ${clips.jump.name}) via FBXLoader`,
         inspection,
         skinMaterials,
         initialSkinId,
