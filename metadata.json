@@ -1,0 +1,8 @@
+{
+  "name": "AETHERIA",
+  "description": "A stylized 3D fantasy endless runner fitness game controlled by real-time webcam body movement using MediaPipe Pose Landmarker and Three.js.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": []
+}
